@@ -1,0 +1,2683 @@
+---
+title: "Game Scoring"
+author: "Darren Kagey"
+date: "2025-02-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(cfbfastR)
+library(tidyverse)
+library(stringi)
+library(data.table)
+library(ggplot2)
+library(ggimage)
+library(magick)
+```
+
+
+```{r}
+# load data
+Miami2024_orig <- load_cfb_pbp(year=2024) %>% filter(pos_team == "Miami (OH)" | def_pos_team == "Miami (OH)") %>% 
+  mutate(week = case_when(
+    week == 1 & (pos_team == "Colorado State" | def_pos_team == "Colorado State") ~ 16,
+    TRUE ~ week
+  ))
+
+# sort
+Miami2024_orig <- Miami2024_orig[order(Miami2024_orig$week, -Miami2024_orig$adj_TimeSecsRem, Miami2024_orig$game_play_number, Miami2024_orig$drive_play_number),]
+
+# only necessary variables
+Miami2024 <- Miami2024_orig[c(1:5,7:11,13:22,31,38,45:46,58,60,63:65,69,73,76:77,82,90,97:98,114,126,129,142,144,153,155,167,186,188,190,194,197,199:200,204:222,224:225,301:304,318:319)]
+
+## get team names and colors
+TeamColorsLogos <- cfbd_team_info() %>%  select(school, color, logo)
+
+## for muffed punt plays
+# may need altered for another team
+muffed_punts_and_after <- Miami2024 %>%  filter((punt_play == 1 & str_detect(play_text, " , returns for") == TRUE & punt_blocked == 0)| (punt_play == 0 & (play_type %in% c("Rush", "Pass Reception", "Pass Incompletion", "Rushing Touchdown", "Passing Touchdown", "Penalty")) & lag(pos_team, n=1) == pos_team & lag(punt_play, n=1) == 1 & down < lag(down,n=1) & lag((str_detect(play_text, " , returns for")), n=1) == TRUE) | (punt_play == 0 & (play_type %in% c("Rush", "Pass Reception", "Pass Incompletion", "Rushing Touchdown", "Passing Touchdown", "Penalty")) & lag(pos_team, n=1) == pos_team & lag(punt_play, n=2) ==1 & lag(play_type, n=1) == "Timeout" & down < lag(down,n=1)) | (punt_play == 1 & play_type == "Punt Team Fumble Recovery" & punt_blocked == 0) | (punt_play == 0 & lag(play_type,n=1) == "Punt Team Fumble Recovery" & lag(punt_blocked,n=1) == 0 & lag(pos_team, n=1) == pos_team))
+
+muffed_punts <- muffed_punts_and_after %>%  mutate(lag_pos_team = lag(pos_team, n=1)) %>% 
+  mutate(check = case_when(
+  (punt_play == 0 & (play_type %in% c("Rush", "Pass Reception", "Pass Incompletion", "Rushing Touchdown", "Passing Touchdown", "Penalty")) & lag_pos_team == pos_team) |
+  ( (play_type %in% c("Rush", "Pass Reception", "Pass Incompletion", "Rushing Touchdown", "Passing Touchdown", "Penalty"))  & (lag(punt_play, n=1) == 1 | lag(penalty_flag, n=1) == TRUE) & (punt_play == 0) & (lag_pos_team == pos_team)) |
+   ((play_type %in% c("Rush", "Pass Reception", "Pass Incompletion", "Rushing Touchdown", "Passing Touchdown", "Penalty")) & lag(play_type, n=1) == "Timeout" & lag(play_type, n=2) == "Punt" & (punt_play == 0) & (lag_pos_team == pos_team) & lag(lag_pos_team, n=1) == pos_team)  ~ 1
+)) %>% 
+  filter(is.na(check) & lead(check, n=1) == 1) %>% 
+  mutate(muffed_punt_var = case_when(is.na(check) ~ 1,
+                                     TRUE ~ 0)) %>% 
+  select(id_play, game_id, game_play_number, drive_play_number, muffed_punt_var)
+
+# create indicators for play scores
+Miami2024_score <- Miami2024 %>% 
+  mutate(EPA = case_when(
+    is.na(EPA) ~ 0,
+          TRUE ~ EPA),
+    def_EPA = case_when(
+      is.na(def_EPA) ~ 0,
+      TRUE ~ def_EPA),
+    week = as.character(week),
+         run_10 = case_when(
+    first_by_yards == 1 & rush == 1 & yards_gained >= 10 ~ 1,
+    TRUE ~ 0
+  ),
+  weighted_run_10 = run_10*EPA,
+  pass_15 = case_when(
+     (first_by_yards == 1 & pass == 1 & completion ==1 & yards_gained >= 15) ~ 1,
+     TRUE ~0),
+  weighted_pass_15 = pass_15*EPA,
+  third_down_conv= case_when(
+     (down == 3  & play_type != "Timeout" & turnover == 0 & (first_by_yards == 1 | first_by_penalty == 1 | yards_gained >= distance)) ~ 1,
+   TRUE ~ 0
+  ),
+  weighted_third_down_conv = third_down_conv*EPA,
+  fourth_down_conv = case_when(
+     down == 4  & play_type != "Timeout" & turnover == 0 & punt == 0 & fg_made == FALSE & ((first_by_yards == 1 | first_by_penalty == 1) |
+   (yards_gained >= distance)) ~ 1,
+   TRUE ~ 0
+  ),
+ weighted_fourth_down_conv = fourth_down_conv*EPA,
+  TD = case_when(
+    touchdown == 1 | (td_play == 1 & drive_pts > 5) ~ 2,
+    TRUE ~ 0
+  ),
+ weighted_TD = TD*EPA,
+  net_kick_yds = yds_kickoff - yds_kickoff_return,
+  long_KO_return = case_when(
+     kickoff_play == 1 & kickoff_tb == 0 & kickoff_onside == 0 & kickoff_oob == 0 & kickoff_fair_catch == 0 & kickoff_downed == 0  & (yds_kickoff > (-35 + yards_to_goal)) & (net_kick_yds < (-35+ yards_to_goal)) ~ 1,
+     TRUE ~ 0
+  ),
+  weighted_long_KO_return = long_KO_return*EPA,
+  long_punt_return = case_when(
+    punt_tb == 0 & yds_punt_return >10 ~ 1,
+    TRUE ~ 0
+  ),
+ weighted_long_punt_return = long_punt_return*EPA,
+  def_penalty = case_when(
+    str_detect(play_type,"Return Touchdown") == FALSE & ((penalty_offset == TRUE & end_of_half == 0) | (yds_penalty > 0 & penalty_declined == FALSE & end_of_half == 0 ) | (yds_penalty == 0 & yards_gained > 0 & penalty_declined == FALSE & end_of_half == 0) | (penalty_flag == TRUE & turnover_indicator == 1 & change_of_pos_team == 0 & yards_gained > 0 & penalty_declined == FALSE & end_of_half == 0)) ~ 1,
+    TRUE ~ 0
+  ),
+ weighted_def_penalty = def_penalty*EPA,
+  FG = case_when(
+    fg_inds == 1 ~ 1,
+    fg_inds == 0 ~ 0
+  ),
+ weighted_FG = FG*EPA,
+  two_point_conv = case_when(
+    str_detect(play_text, "for Two-Point Conversion") ~ 0.5,
+    TRUE ~ 0
+  ),
+ weighted_two_point_conv = two_point_conv*EPA,
+  blocked_punt = case_when(
+    punt_blocked == 1 ~ 1,
+    punt_blocked == 0 ~ 0),
+ weighted_blocked_punt = blocked_punt*EPA) %>% 
+  left_join(muffed_punts, by=c("id_play","game_id","game_play_number", "drive_play_number")) %>% 
+  mutate(
+  turnover = case_when(
+    (turnover == 1 & downs_turnover == 0 & fg_inds == 0) | (turnover == 1 & downs_turnover == 0 & play_type == "Blocked Field Goal") | (downs_turnover == 0 & turnover_indicator == 1 & safety == 0 & penalty_flag == TRUE & change_of_pos_team == 1) | (downs_turnover == 0 & turnover_indicator == 1 & safety == 1 & change_of_pos_team == 1) | (downs_turnover == 0 & turnover_vec ==1 & fg_inds == 0) | (turnover_vec == 1 & downs_turnover == 0 & play_type == "Blocked Field Goal") |(muffed_punt_var == 1) ~ 1,
+    TRUE ~ 0 
+  ),
+  weighted_turnover = turnover*def_EPA,
+  turnover_taken_past_LOS = case_when((turnover == 1 & is.na(muffed_punt_var) & (yards_to_goal + lead(yards_to_goal,n=1)) <100 & lead(play_type, n=1) != "Timeout" & play_type != "Timeout") | (turnover == 1 & is.na(muffed_punt_var) & (yards_to_goal + lead(yards_to_goal,n=2)) <100 & lead(play_type,n=1) == "Timeout" & lead(play_type, n=2) != "Timeout" & play_type != "Timeout") ~ 1,
+  TRUE~ 0
+  ),
+  weighted_turnover_taken_past_LOS = turnover_taken_past_LOS*def_EPA,
+  sack_tfl = case_when(
+    (yards_gained <= 0 & penalty_flag == FALSE & sack == 1) | ((yards_gained < 0 & penalty_flag == FALSE) & (sack == 1 | yds_rushed <0 | yds_receiving <0)) | ((yards_gained >= 0 & penalty_flag == FALSE & fumble_vec == 0 & lead(play_type, n=1) != "Timeout" & play_type != "Timeout" & lead(yards_to_goal,n=1) > yards_to_goal) & (sack == 1| yds_rushed < 0 | yds_receiving < 0)) | ((yards_gained >= 0 & penalty_flag == FALSE & fumble_vec == 0 & lead(play_type, n=1) == "Timeout") & play_type != "Timeout" & lead(play_type, n=2) != "Timeout" & lead(yards_to_goal, n=2) > yards_to_goal & (sack ==1 |yds_rushed < 0 | yds_receiving < 0)) ~ 1,
+    TRUE ~ 0
+  ),
+  weighted_sack_tfl = sack_tfl*def_EPA,
+  blocked_kick = case_when(
+    punt_play = 0 & (((str_detect(play_type, "Blocked") == TRUE | str_detect(play_text, "block") == TRUE | str_detect(play_text, "BLOCK") == TRUE) & penalty_flag == FALSE) | ((str_detect(play_type, "Blocked") == TRUE | str_detect(play_text, "block") == TRUE) & penalty_flag == TRUE & str_detect(play_text, "kick attempt blocked") == TRUE)) ~ 1,
+    TRUE ~ 0
+  ),
+  weighted_blocked_kick = blocked_kick*def_EPA,
+  failed_PAT = case_when(
+    (str_detect(play_text, "missed") == TRUE | str_detect(play_text, "MISSED") == TRUE | str_detect(play_text, "fail") == TRUE) & str_detect(play_text, "PAT") == TRUE ~ 1,
+    TRUE ~ 0),
+  weighted_failed_PAT = failed_PAT*def_EPA,
+  fail_two_point_conv = case_when(
+    (str_detect(play_text, "fail") == TRUE | str_detect(play_text, "FAIL") == TRUE) & (str_detect(play_text, "Two-Point") == TRUE | str_detect(play_text, "TWO-POINT")) ~ 0.5,
+    TRUE ~ 0
+  ),
+  weighted_fail_two_point_conv = fail_two_point_conv*def_EPA,
+  filt_punt_play = case_when(
+    punt_play == 1 & def_penalty == 0 & lead(play_type, n=1) %in% c("Rush", "Pass Reception", "Pass Incompletion", "Rushing Touchdown", "Passing Touchdown", "Penalty", "Timeout") & penalty_no_play == FALSE ~ 1,
+    TRUE ~ 0
+  ),
+  punt_yds_num = as.numeric(stri_extract_first(play_text, regex="\\d+")),
+  punt_yds_fixed = case_when(
+    filt_punt_play == 1 ~ punt_yds_num,
+    filt_punt_play == 0 ~ 0
+  ),
+  negative_punt_return = case_when(
+    punt_tb == 0 & punt_oob == 0 & punt_fair_catch == 0 & punt_downed == 0 & is.na(yds_punt_return) & punt_play == 1 & def_penalty == 0 & lead(play_type,n=1) != "Kickoff" & lead(play_type,n=1) != "Kickoff Return" & penalty_no_play == FALSE & abs(lead(yards_to_goal,n=1) - yards_to_goal) > punt_yds_fixed ~ 1,
+    TRUE ~ 0
+  ),
+  weighted_negative_punt_return = negative_punt_return*def_EPA,
+  KO_tkl_inside_25 = case_when(
+    kickoff_play == 1 & kickoff_safety == 0 & kickoff_tb == 0 & kickoff_onside == 0 & kickoff_oob == 0 & penalty_flag == FALSE & (100 - lead(yards_to_goal, n=1)) < 25 ~ 1,
+    TRUE ~ 0
+  ),
+  weighted_KO_tkl_inside_25 = KO_tkl_inside_25*def_EPA,
+  safety = safety,
+  weighted_safety = safety*def_EPA,
+  off_penalty = case_when(
+    str_detect(play_type,"Return Touchdown") == FALSE & ((penalty_offset == TRUE & end_of_half == 0) | (yds_penalty < 0 & penalty_declined == FALSE & end_of_half == 0 ) | (yds_penalty == 0 & yards_gained > 0 & penalty_declined == FALSE & end_of_half == 0) | (penalty_flag == TRUE & turnover_indicator == 1 & change_of_pos_team == 0 & yards_gained < 0 & penalty_declined == FALSE & end_of_half == 0)) ~ 1,
+    TRUE ~ 0
+  ),
+  weighted_off_penalty = off_penalty*def_EPA,
+  def_td = case_when(
+    defense_score_play == 1 & td_play ==1 & (!(play_type %in% c("Kickoff Return Touchdown", "Punt Return Touchdown"))) ~ 1,
+    TRUE ~ 0
+  ),
+  weighted_def_td = def_td*def_EPA,
+  punt_inside_10 = case_when(
+    (punt_tb == 0 & punt_play == 1 & def_penalty == 0 & lead(play_type,n=1) != "Kickoff" & lead(play_type,n=1) != "Kickoff Return" & penalty_no_play == FALSE & lead(yards_to_goal,n=1) > 90) ~ 2, 
+    TRUE ~ 0
+  ),
+  weighted_punt_inside_10 = punt_inside_10*def_EPA,
+  third_down_stop = case_when( # will need altered for another team
+   down == 3 & (lead(down, n=1) == 4 | turnover == 1 | (lead(down, n=1) != 4 & (lead(play_type,n=1) == "End Period" | (lead(end_of_half, n=1) == 1 & str_detect(play_text, "Kneel") == FALSE & str_detect(play_text, "kneel") == FALSE)  | (lead(punt_play, n=2) == 1 & play_type != "Penalty") | (lead(fg_inds,n=2) == TRUE & lead(fg_made,n=2) == TRUE & lead(pos_team,n=2) == pos_team) | lag(down,n=1) == 4 & lag(punt,n=1) == 1 & lag(play_type,n=2) == "Timeout"))) & penalty_no_play == FALSE & (!(play_type %in% c("Timeout", "Rushing Touchdown", "Passing Touchdown"))) & first_by_yards == FALSE & fg_made == FALSE & first_by_penalty == 0 ~ 1,
+   TRUE ~ 0
+  ),
+  weighted_third_down_stop = third_down_stop*def_EPA,
+  oddities = case_when(
+    (play_type == "Penalty" & down ==4 & lag(down,n=1)== 4 & lead(down,n=1) == 1 &lead(pos_team,n=1) == def_pos_team) ~ 1,
+    TRUE ~ 0),
+  fourth_down_stop = case_when(  # will need altered for another team
+   down == 4 & (lag(down, n=1) == 3 | lag(down,n=1) == 4) &(lead(down,n=1) %in% c(1,0)) & penalty_no_play == FALSE & (!(play_type %in% c("Timeout", "Rushing Touchdown", "Passing Touchdown"))) & first_by_yards == FALSE & fg_made == FALSE & first_by_penalty == 0 & (down_end != 4 | (down_end == 4 & fg_inds == TRUE & fg_made == FALSE)) & oddities == 0 & punt == 0 ~ 1,
+    TRUE ~ 0
+  ),
+  weighted_fourth_down_stop = fourth_down_stop*def_EPA,
+  Offense = ifelse(punt_play == 1, def_pos_team, pos_team),
+  Defense = ifelse(punt_play == 1, pos_team, def_pos_team)) %>% 
+  relocate(Offense, .after = pos_team) %>% 
+  relocate(Defense, .after = def_pos_team) %>% 
+  left_join(TeamColorsLogos, by=c("Offense"="school")) %>% 
+  mutate(off_color = color, off_logo = logo) %>% 
+  select(-color, -logo, - pos_team, - def_pos_team) %>% 
+  left_join(TeamColorsLogos, by=c("Defense"="school")) %>% 
+  mutate(def_color = color, def_logo = logo) %>% 
+  select(-color, -logo) 
+
+# split into list by week
+Miami2024List <- split(Miami2024_score, Miami2024_score$week)
+
+
+
+# name list elements
+names(Miami2024List) <- c("Week 1",  paste(rep("Week", 6), 11:16), paste(rep("Week", 7), 3:9))
+```
+
+```{r}
+# calculate play and game scores for each week
+game_scores <- function(x){
+  scores <- x %>% 
+    mutate(raw_tot_play_score =  run_10 + pass_15 + third_down_conv + fourth_down_conv + TD + long_KO_return + long_punt_return + def_penalty + FG + two_point_conv + blocked_punt + turnover + turnover_taken_past_LOS + sack_tfl + blocked_kick + failed_PAT + fail_two_point_conv + negative_punt_return + KO_tkl_inside_25 + safety + off_penalty + def_td + punt_inside_10 + third_down_stop + fourth_down_stop,
+             raw_off_play_score = run_10 + pass_15 + third_down_conv + fourth_down_conv + TD + long_KO_return + long_punt_return + def_penalty + FG + two_point_conv + blocked_punt,
+         raw_def_play_score = turnover + turnover_taken_past_LOS + sack_tfl + blocked_kick + failed_PAT + fail_two_point_conv + negative_punt_return + KO_tkl_inside_25 + safety + off_penalty + def_td + punt_inside_10 + third_down_stop + fourth_down_stop,
+         Miami_off_play_score = case_when(
+      Offense == "Miami (OH)" ~ run_10 + pass_15 + third_down_conv + fourth_down_conv + TD + long_KO_return + long_punt_return + def_penalty + FG + two_point_conv + blocked_punt,
+      Offense != "Miami (OH)" ~ 0
+    ),
+    Miami_def_play_score = case_when(
+             Defense == "Miami (OH)" ~ turnover + turnover_taken_past_LOS + sack_tfl + blocked_kick + failed_PAT + fail_two_point_conv + negative_punt_return + KO_tkl_inside_25 + safety + off_penalty + def_td + punt_inside_10 + third_down_stop + fourth_down_stop,
+             Defense != "Miami (OH)" ~ 0
+           ),
+    Miami_tot_play_score = Miami_off_play_score + Miami_def_play_score,
+    Opp_off_play_score = case_when(
+      Offense != "Miami (OH)" ~ run_10 + pass_15 + third_down_conv + fourth_down_conv + TD + long_KO_return + long_punt_return + def_penalty + FG + two_point_conv + blocked_punt,
+      Offense == "Miami (OH)" ~ 0
+    ),
+     Opp_def_play_score = case_when(
+             Defense != "Miami (OH)" ~ turnover + turnover_taken_past_LOS + sack_tfl + blocked_kick + failed_PAT + fail_two_point_conv + negative_punt_return + KO_tkl_inside_25 + safety + off_penalty + def_td + punt_inside_10 + third_down_stop + fourth_down_stop,
+             Defense == "Miami (OH)" ~ 0
+           ),
+    Opp_tot_play_score = Opp_off_play_score + Opp_def_play_score,
+         raw_weighted_tot_play_score = weighted_run_10 + weighted_pass_15 + weighted_third_down_conv + weighted_fourth_down_conv + weighted_TD + weighted_long_KO_return + weighted_long_punt_return + weighted_def_penalty + weighted_FG + weighted_two_point_conv + weighted_blocked_punt + weighted_turnover + weighted_turnover_taken_past_LOS + weighted_sack_tfl + weighted_blocked_kick + weighted_failed_PAT + weighted_fail_two_point_conv + weighted_negative_punt_return + weighted_KO_tkl_inside_25 + weighted_safety + weighted_off_penalty + def_td + punt_inside_10 + third_down_stop + weighted_fourth_down_stop,
+         raw_weighted_off_play_score = weighted_run_10 + weighted_pass_15 + weighted_third_down_conv + weighted_fourth_down_conv + weighted_TD + weighted_long_KO_return + weighted_long_punt_return + weighted_def_penalty + weighted_FG + weighted_two_point_conv + weighted_blocked_punt,
+         raw_weighted_def_play_score = weighted_turnover + weighted_turnover_taken_past_LOS + weighted_sack_tfl + weighted_blocked_kick + weighted_failed_PAT + weighted_fail_two_point_conv + weighted_negative_punt_return + weighted_KO_tkl_inside_25 + weighted_safety + weighted_off_penalty + def_td + punt_inside_10 + third_down_stop + weighted_fourth_down_stop,
+    Miami_weighted_off_play_score = case_when(
+      Offense == "Miami (OH)" ~ weighted_run_10 + weighted_pass_15 + weighted_third_down_conv + weighted_fourth_down_conv + weighted_TD + weighted_long_KO_return + weighted_long_punt_return + weighted_def_penalty + weighted_FG + weighted_two_point_conv + weighted_blocked_punt,
+      Offense != "Miami (OH)" ~ 0
+      ),
+    Miami_weighted_def_play_score = case_when(
+        Defense == "Miami (OH)" ~ weighted_turnover + weighted_turnover_taken_past_LOS + weighted_sack_tfl + weighted_blocked_kick + weighted_failed_PAT + weighted_fail_two_point_conv + weighted_negative_punt_return + weighted_KO_tkl_inside_25 + weighted_safety + weighted_off_penalty + def_td + punt_inside_10 + third_down_stop + weighted_fourth_down_stop,
+        Defense != "Miami (OH)" ~ 0
+           ),
+    Miami_weighted_tot_play_score = Miami_weighted_off_play_score + Miami_weighted_def_play_score,
+    Opp_weighted_off_play_score = case_when(
+      Offense != "Miami (OH)" ~ weighted_run_10 + weighted_pass_15 + weighted_third_down_conv + weighted_fourth_down_conv + weighted_TD + weighted_long_KO_return + weighted_long_punt_return + weighted_def_penalty + weighted_FG + weighted_two_point_conv + weighted_blocked_punt,
+      Offense == "Miami (OH)" ~ 0
+      ),
+    Opp_weighted_def_play_score = case_when(
+        Defense != "Miami (OH)" ~ weighted_turnover + weighted_turnover_taken_past_LOS + weighted_sack_tfl + weighted_blocked_kick + weighted_failed_PAT + weighted_fail_two_point_conv + weighted_negative_punt_return + weighted_KO_tkl_inside_25 + weighted_safety + weighted_off_penalty + def_td + punt_inside_10 + third_down_stop + weighted_fourth_down_stop,
+        Defense == "Miami (OH)" ~ 0
+           ),
+    Opp_weighted_tot_play_score = Opp_weighted_off_play_score + Opp_weighted_def_play_score,
+    Miami_OffScore = cumsum(Miami_off_play_score),
+    Miami_DefScore = cumsum(Miami_def_play_score),
+    Miami_TotScore = cumsum(Miami_tot_play_score),
+    Opp_OffScore = cumsum(Opp_off_play_score),
+    Opp_DefScore = cumsum(Opp_def_play_score),
+    Opp_TotScore = cumsum(Opp_tot_play_score),
+    WeightedMiami_OffScore = cumsum(Miami_weighted_off_play_score),
+    WeightedMiami_DefScore = cumsum(Miami_weighted_def_play_score),
+    WeightedMiami_TotScore = cumsum(Miami_weighted_tot_play_score),
+    WeightedOpp_OffScore = cumsum(Opp_weighted_off_play_score),
+    WeightedOpp_DefScore = cumsum(Opp_weighted_def_play_score),
+    WeightedOpp_TotScore = cumsum(Opp_weighted_tot_play_score))
+  
+  sorted_scores <- scores[order(scores$week, -scores$adj_TimeSecsRem, scores$game_play_number, scores$drive_play_number),]
+  
+  sorted_scores_relocate <- sorted_scores %>% relocate(Miami_OffScore, .after = def_EPA) %>% 
+    relocate(Miami_DefScore, .after = Miami_OffScore) %>% 
+    relocate(Opp_OffScore, .after = Miami_DefScore) %>% 
+    relocate(Opp_DefScore, .after = Opp_OffScore) %>% 
+    relocate(Miami_TotScore, .after = Opp_DefScore) %>%
+    relocate(Opp_TotScore, .after = Miami_TotScore) %>% 
+    relocate(WeightedMiami_OffScore, .after = Opp_TotScore) %>% 
+    relocate(WeightedMiami_DefScore, .after = WeightedMiami_OffScore) %>% 
+    relocate(WeightedOpp_OffScore, .after = WeightedMiami_DefScore) %>% 
+    relocate(WeightedOpp_DefScore, .after = WeightedOpp_OffScore) %>% 
+    relocate(WeightedMiami_TotScore, .after = WeightedOpp_DefScore) %>%
+    relocate(WeightedOpp_TotScore, .after = WeightedMiami_TotScore) %>% 
+    relocate(off_color, .after = WeightedOpp_TotScore) %>% 
+    relocate(def_color, .after = off_color) %>% 
+    relocate(off_logo, .after = def_color) %>% 
+    relocate(def_logo, .after = off_logo)
+  
+  print(sorted_scores_relocate)
+}
+
+Miami2024ScoresList <- lapply(Miami2024List, game_scores)
+
+```
+
+
+```{r}
+# visualize game scores
+
+######################################### Week 1: Northwestern
+NW_Total <- ggplot(data = Miami2024ScoresList$`Week 1`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Northwestern"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#582c83"),
+                    labels = c("Miami (OH)", "Northwestern"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=40.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=40.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/77.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,44)) +
+ scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,42,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Northwestern vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Northwestern plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+NW_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 1`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#582c83", "#a4000c"),
+                    labels = c("Northwestern Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/77.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,23)) +
+ scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,21,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Northwestern vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Northwestern defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+NW_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 1`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#582c83"),
+                    labels = c("Miami (OH) Defense", "Northwestern Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/77.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,24)) +
+  scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,21,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Northwestern vs. Miami (OH)",
+         subtitle = "Northwestern offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+NW_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 1`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Northwestern"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#582c83"),
+                    labels = c("Miami (OH)", "Northwestern"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=60.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=60.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/77.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,65)) +
+ scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,65,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left" ) +
+ labs(title = "EPA-Weighted Game Scoring for Northwestern vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Northwestern plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+NW_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 1`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#582c83", "#a4000c"),
+                    labels = c("Northwestern Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=27.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=27.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/77.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.7,30)) +
+  scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,28,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Northwestern vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Northwestern defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+NW_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 1`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#582c83"),
+                    labels = c("Miami (OH) Defense", "Northwestern Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/77.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,40)) +
+  scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,39,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Northwestern vs. Miami (OH)",
+         subtitle = "Northwestern offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("NW_Total.png", plot =  NW_Total, height = 6, width = 9)
+ggsave("NW_MiamiOff.png", plot =  NW_MiamiOff, height = 6, width = 9)
+ggsave("NW_MiamiDef.png", plot =  NW_MiamiDef, height = 6, width = 9)
+ggsave("NW_WeightedTot.png", plot =  NW_WeightedTot, height = 6, width = 9)
+ggsave("NW_WeightedMiamiOff.png", plot =  NW_WeightedMiamiOff, height = 6, width = 9)
+ggsave("NW_WeightedMiamiDef.png", plot =  NW_WeightedMiamiDef, height = 6, width = 9)
+
+```
+
+
+```{r}
+######################################### Week 3: Cincinnati
+UC_Total <- ggplot(data = Miami2024ScoresList$`Week 3`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Cincinnati"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("black","#a4000c"),
+                    labels = c("Cincinnati", "Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2132.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,40)) +
+ scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,40,4))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Cincinnati vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Cincinnati plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+UC_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 3`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("black", "#a4000c"),
+                    labels = c("Cincinnati Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2132.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,153.4), ylim = c(-.1,23)) +
+ scale_x_continuous(breaks = c(1,37,76,110,153), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,21,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Cincinnati vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Cincinnati defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+UC_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 3`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "black"),
+                    labels = c("Miami (OH) Defense", "Northwestern Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=16.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=16.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2132.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,153.4), ylim = c(-.1,18)) +
+  scale_x_continuous(breaks = c(1,37,76,110,153), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,16,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Cincinnati vs. Miami (OH)",
+         subtitle = "Cincinnati offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+UC_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 3`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Cincinnati"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("black","#a4000c"),
+                    labels = c("Cincinnati","Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=57.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=57.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2132.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,63)) +
+ scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,60,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Cincinnati vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Cincinnati plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+UC_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 3`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("black", "#a4000c"),
+                    labels = c("Cincinnati Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=32, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=32, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2132.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,153.4), ylim = c(-.1,35)) +
+  scale_x_continuous(breaks = c(1,37,76,110,153), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,35,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left"
+        
+        ) +
+    labs(title = "EPA-Weighted Game Scoring for Cincinnati vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Cincinnati defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+UC_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 3`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "black"),
+                    labels = c("Miami (OH) Defense", "Cincinnati Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=25.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=25.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2132.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,153.4), ylim = c(-.1,28)) +
+  scale_x_continuous(breaks = c(1,37,76,110,153), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,27,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left"
+        
+        ) +
+    labs(title = "EPA-Weighted Game Scoring for Cincinnati vs. Miami (OH)",
+         subtitle = "Cincinnati offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("UC_Total.png", plot =  UC_Total, height = 6, width = 9)
+ggsave("UC_MiamiOff.png", plot =  UC_MiamiOff, height = 6, width = 9)
+ggsave("UC_MiamiDef.png", plot =  UC_MiamiDef, height = 6, width = 9)
+ggsave("UC_WeightedTot.png", plot =  UC_WeightedTot, height = 6, width = 9)
+ggsave("UC_WeightedMiamiOff.png", plot =  UC_WeightedMiamiOff, height = 6, width = 9)
+ggsave("UC_WeightedMiamiDef.png", plot =  UC_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 4: Notre Dame
+ND_Total <- ggplot(data = Miami2024ScoresList$`Week 4`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Notre Dame"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#0c2340"),
+                    labels = c("Miami (OH)", "Notre Dame"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/87.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,147.4), ylim = c(-.1,48)) +
+ scale_x_continuous(breaks = c(1,32,77,114,147), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,45,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Notre Dame vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Notre Dame plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+ND_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 4`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#0c2340", "#a4000c"),
+                    labels = c("Notre Dame Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=23, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=23, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/87.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,147.4), ylim = c(-.1,25)) +
+ scale_x_continuous(breaks = c(1,32,77,114,147), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,24,4))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Notre Dame vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Notre Dame defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+ND_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 4`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#0c2340"),
+                    labels = c("Miami (OH) Defense", "Notre Dame Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/87.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,147.4), ylim = c(-.1,23)) +
+  scale_x_continuous(breaks = c(1,32,77,114,147), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,21,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Notre Dame vs. Miami (OH)",
+         subtitle = "Notre Dame offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ND_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 4`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Notre Dame"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#0c2340"),
+                    labels = c("Miami (OH)", "Notre Dame"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=74.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=74.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/87.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,147.4), ylim = c(-.1,80)) +
+ scale_x_continuous(breaks = c(1,32,77,114,147), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,80,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Notre Dame vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Notre Dame plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+ND_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 4`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#0c2340", "#a4000c"),
+                    labels = c("Notre Dame Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=29.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=29.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/87.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,147.4), ylim = c(-.1,33)) +
+  scale_x_continuous(breaks = c(1,32,77,114,147), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,30,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Notre Dame vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Notre Dame defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ND_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 4`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#0c2340"),
+                    labels = c("Miami (OH) Defense", "Notre Dame Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=45.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=45.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/87.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,147.4), ylim = c(-.1,49)) +
+  scale_x_continuous(breaks = c(1,32,77,114,147), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,48,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Notre Dame vs. Miami (OH)",
+         subtitle = "Notre Dame offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("ND_Total.png", plot =  ND_Total, height = 6, width = 9)
+ggsave("ND_MiamiOff.png", plot =  ND_MiamiOff, height = 6, width = 9)
+ggsave("ND_MiamiDef.png", plot =  ND_MiamiDef, height = 6, width = 9)
+ggsave("ND_WeightedTot.png", plot =  ND_WeightedTot, height = 6, width = 9)
+ggsave("ND_WeightedMiamiOff.png", plot =  ND_WeightedMiamiOff, height = 6, width = 9)
+ggsave("ND_WeightedMiamiDef.png", plot =  ND_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+Miami2024ScoresList
+min(Miami2024ScoresList$`Week 14`$WeightedMiami_TotScore)
+min(Miami2024ScoresList$`Week 14`$WeightedMiami_OffScore)
+min(Miami2024ScoresList$`Week 14`$WeightedMiami_DefScore)
+min(Miami2024ScoresList$`Week 14`$WeightedOpp_TotScore)
+min(Miami2024ScoresList$`Week 14`$WeightedOpp_OffScore)
+min(Miami2024ScoresList$`Week 14`$WeightedOpp_DefScore)
+```
+
+```{r}
+######################################### Week 5: UMass
+UMass_Total <- ggplot(data = Miami2024ScoresList$`Week 5`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "UMass"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#B1B3B3"),
+                    labels = c("Miami (OH)", "UMass"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/113.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,142.4), ylim = c(-.1,40)) +
+ scale_x_continuous(breaks = c(1,35,71,100,142), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,39,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for UMass vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all UMass plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+UMass_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 5`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#B1B3B3", "#a4000c"),
+                    labels = c("UMass Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=18, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=18, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/113.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,142.4), ylim = c(-.1,20)) +
+ scale_x_continuous(breaks = c(1,35,71,100,142), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,18,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for UMass vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. UMass defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+UMass_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 5`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#B1B3B3"),
+                    labels = c("Miami (OH) Defense", "UMass Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=22.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=22.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/113.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,142.4), ylim = c(-.1,25)) +
+  scale_x_continuous(breaks = c(1,35,71,100,142), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,24,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for UMass vs. Miami (OH)",
+         subtitle = "UMass offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+UMass_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 5`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "UMass"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#B1B3B3"),
+                    labels = c("Miami (OH)", "UMass"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=69.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=69.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/113.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,142.4), ylim = c(-.1,75)) +
+ scale_x_continuous(breaks = c(1,35,71,100,142), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,75,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for UMass vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all UMass plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+UMass_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 5`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#B1B3B3", "#a4000c"),
+                    labels = c("UMass Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=32.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=32.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/113.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,142.4), ylim = c(-.1,36)) +
+  scale_x_continuous(breaks = c(1,35,71,100,142), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,35,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for UMass vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. UMass defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+UMass_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 5`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#B1B3B3"),
+                    labels = c("Miami (OH) Defense", "UMass Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=55.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=55.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/113.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,142.4), ylim = c(-.1,60)) +
+  scale_x_continuous(breaks = c(1,35,71,100,142), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,57,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for UMass vs. Miami (OH)",
+         subtitle = "UMass offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("UMass_Total.png", plot =  UMass_Total, height = 6, width = 9)
+ggsave("UMass_MiamiOff.png", plot =  UMass_MiamiOff, height = 6, width = 9)
+ggsave("UMass_MiamiDef.png", plot =  UMass_MiamiDef, height = 6, width = 9)
+ggsave("UMass_WeightedTot.png", plot =  UMass_WeightedTot, height = 6, width = 9)
+ggsave("UMass_WeightedMiamiOff.png", plot =  UMass_WeightedMiamiOff, height = 6, width = 9)
+ggsave("UMass_WeightedMiamiDef.png", plot =  UMass_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 6: Toledo
+Tol_Total <- ggplot(data = Miami2024ScoresList$`Week 6`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Toledo"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#ffcd00"),
+                    labels = c("Miami (OH)", "Toledo"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=41.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=41.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2649.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,45)) +
+ scale_x_continuous(breaks = c(1,28,78,115,150), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,42,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Toledo vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Toledo plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+Tol_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 6`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#ffcd00", "#a4000c"),
+                    labels = c("Toledo Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=23, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=23, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2649.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,26)) +
+ scale_x_continuous(breaks = c(1,28,78,115,150), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,24,4))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Toledo vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Toledo defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+Tol_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 6`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#ffcd00"),
+                    labels = c("Miami (OH) Defense", "Toledo Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2649.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,23)) +
+  scale_x_continuous(breaks = c(1,28,78,115,150), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,21,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Toledo vs. Miami (OH)",
+         subtitle = "Toledo offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+Tol_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 6`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Toledo"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#ffcd00"),
+                    labels = c("Miami (OH)", "Toledo"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=65, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=65, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2649.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-1.8,70)) +
+ scale_x_continuous(breaks = c(1,28,78,115,150), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,68,4))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Toledo vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Toledo plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+Tol_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 6`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#ffcd00", "#a4000c"),
+                    labels = c("Toledo Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2649.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,48)) +
+  scale_x_continuous(breaks = c(1,28,78,115,150), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,45,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Toledo vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Toledo defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+Tol_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 6`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#ffcd00"),
+                    labels = c("Miami (OH) Defense", "Toledo Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=19, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=19, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2649.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-1.7,21)) +
+  scale_x_continuous(breaks = c(1,28,78,115,150), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,20,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Toledo vs. Miami (OH)",
+         subtitle = "Toledo offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("Tol_Total.png", plot =  Tol_Total, height = 6, width = 9)
+ggsave("Tol_MiamiOff.png", plot =  Tol_MiamiOff, height = 6, width = 9)
+ggsave("Tol_MiamiDef.png", plot =  Tol_MiamiDef, height = 6, width = 9)
+ggsave("Tol_WeightedTot.png", plot =  Tol_WeightedTot, height = 6, width = 9)
+ggsave("Tol_WeightedMiamiOff.png", plot =  Tol_WeightedMiamiOff, height = 6, width = 9)
+ggsave("Tol_WeightedMiamiDef.png", plot =  Tol_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 7: EMU
+EMU_Total <- ggplot(data = Miami2024ScoresList$`Week 7`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Eastern Michigan"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#00331b", "#a4000c"),
+                    labels = c("Eastern Michigan","Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2199.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,48)) +
+ scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,45,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Eastern Michigan vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Eastern Michigan plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+EMU_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 7`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#00331b", "#a4000c"),
+                    labels = c("Eastern Michigan Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2199.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,143.4), ylim = c(-.1,23)) +
+ scale_x_continuous(breaks = c(1,35,68,101,143), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,21,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Eastern Michigan vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Eastern Michigan defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+EMU_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 7`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#00331b"),
+                    labels = c("Miami (OH) Defense", "Eastern Michigan Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=24.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=24.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2199.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,143.4), ylim = c(-.1,27)) +
+  scale_x_continuous(breaks = c(1,35,68,101,143), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,25,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Eastern Michigan vs. Miami (OH)",
+         subtitle = "Eastern Michigan offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+EMU_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 7`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Eastern Michigan"), show.legend = T, size = 1) +
+ scale_color_manual(values = c( "#00331b","#a4000c"),
+                    labels = c("Eastern Michigan", "Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=79.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=79.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2199.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,143.4), ylim = c(-.3,88)) +
+ scale_x_continuous(breaks = c(1,35,68,101,143), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,85,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Eastern Michigan vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Eastern Michigan plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+EMU_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 7`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#00331b", "#a4000c"),
+                    labels = c("Eastern Michigan Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=55.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=55.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2199.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,143.4), ylim = c(-.3,60)) +
+  scale_x_continuous(breaks = c(1,35,68,101,143), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,60,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Eastern Michigan vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Eastern Michigan defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+EMU_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 7`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#00331b"),
+                    labels = c("Miami (OH) Defense", "Eastern Michigan Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=31.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=31.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2199.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,143.4), ylim = c(-.1,35)) +
+  scale_x_continuous(breaks = c(1,35,68,101,143), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,33,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Eastern Michigan vs. Miami (OH)",
+         subtitle = "Eastern Michigan offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("EMU_Total.png", plot =  EMU_Total, height = 6, width = 9)
+ggsave("EMU_MiamiOff.png", plot =  EMU_MiamiOff, height = 6, width = 9)
+ggsave("EMU_MiamiDef.png", plot =  EMU_MiamiDef, height = 6, width = 9)
+ggsave("EMU_WeightedTot.png", plot =  EMU_WeightedTot, height = 6, width = 9)
+ggsave("EMU_WeightedMiamiOff.png", plot =  EMU_WeightedMiamiOff, height = 6, width = 9)
+ggsave("EMU_WeightedMiamiDef.png", plot =  EMU_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 8: Ohio
+OUReg_Total <- ggplot(data = Miami2024ScoresList$`Week 8`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Ohio"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#295A29"),
+                    labels = c("Miami (OH)", "Ohio"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,40)) +
+ scale_x_continuous(breaks = c(1,37,67,106,150), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,39,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Ohio vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Ohio plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+OUReg_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 8`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#295A29", "#a4000c"),
+                    labels = c("Ohio Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=18.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=18.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,20)) +
+ scale_x_continuous(breaks = c(1,37,67,106,150), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,20,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Ohio vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Ohio defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+OUReg_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 8`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#295A29"),
+                    labels = c("Miami (OH) Defense", "Ohio Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=24.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=24.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,27)) +
+  scale_x_continuous(breaks = c(1,37,67,106,150), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,25,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Ohio vs. Miami (OH)",
+         subtitle = "Ohio offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+OUReg_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 8`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Ohio"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#295A29"),
+                    labels = c("Miami (OH)", "Ohio"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=55.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=55.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,60)) +
+ scale_x_continuous(breaks = c(1,37,67,106,150), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,57,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Ohio vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Ohio plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+OUReg_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 8`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#295A29", "#a4000c"),
+                    labels = c("Ohio Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=31.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=31.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,35)) +
+  scale_x_continuous(breaks = c(1,37,67,106,150), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,35,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Ohio vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Ohio defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+OUReg_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 8`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#295A29"),
+                    labels = c("Miami (OH) Defense", "Ohio Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=31.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=31.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,150.4), ylim = c(-.1,35)) +
+  scale_x_continuous(breaks = c(1,37,67,106,150), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,35,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Ohio vs. Miami (OH)",
+         subtitle = "Ohio offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("OUReg_Total.png", plot =  OUReg_Total, height = 6, width = 9)
+ggsave("OUReg_MiamiOff.png", plot =  OUReg_MiamiOff, height = 6, width = 9)
+ggsave("OUReg_MiamiDef.png", plot =  OUReg_MiamiDef, height = 6, width = 9)
+ggsave("OUReg_WeightedTot.png", plot =  OUReg_WeightedTot, height = 6, width = 9)
+ggsave("OUReg_WeightedMiamiOff.png", plot =  OUReg_WeightedMiamiOff, height = 6, width = 9)
+ggsave("OUReg_WeightedMiamiDef.png", plot =  OUReg_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 9: CMU
+CMU_Total <- ggplot(data = Miami2024ScoresList$`Week 9`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Central Michigan"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#ffc82e","#a4000c"),
+                    labels = c("Central Michigan", "Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=50.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=50.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2117.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,55)) +
+ scale_x_continuous(breaks = c(1,29,74,105,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,51,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Central Michigan vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Central Michigan plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+CMU_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 9`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#ffc82e", "#a4000c"),
+                    labels = c("Central Michigan Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=31.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=31.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2117.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,35)) +
+ scale_x_continuous(breaks = c(1,29,74,105,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,35,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Central Michigan vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Central Michigan defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+CMU_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 9`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#ffc82e"),
+                    labels = c("Miami (OH) Defense", "Central Michigan Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=19, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=19, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2117.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,21)) +
+  scale_x_continuous(breaks = c(1,29,74,105,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,20,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Central Michigan vs. Miami (OH)",
+         subtitle = "Central Michigan offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+CMU_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 9`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Central Michigan"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#ffc82e","#a4000c"),
+                    labels = c("Central Michigan", "Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=78.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=78.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2117.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,85)) +
+ scale_x_continuous(breaks = c(1,29,74,105,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,85,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Central Michigan vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Central Michigan plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+CMU_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 9`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#ffc82e", "#a4000c"),
+                    labels = c("Central Michigan Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=53.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=53.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2117.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,58)) +
+  scale_x_continuous(breaks = c(1,29,74,105,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,55,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Central Michigan vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Central Michigan defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+CMU_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 9`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#ffc82e"),
+                    labels = c("Miami (OH) Defense", "Central Michigan Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=24.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=24.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2117.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,27)) +
+  scale_x_continuous(breaks = c(1,29,74,105,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,25,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Central Michigan vs. Miami (OH)",
+         subtitle = "Central Michigan offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("CMU_Total.png", plot =  CMU_Total, height = 6, width = 9)
+ggsave("CMU_MiamiOff.png", plot =  CMU_MiamiOff, height = 6, width = 9)
+ggsave("CMU_MiamiDef.png", plot =  CMU_MiamiDef, height = 6, width = 9)
+ggsave("CMU_WeightedTot.png", plot =  CMU_WeightedTot, height = 6, width = 9)
+ggsave("CMU_WeightedMiamiOff.png", plot =  CMU_WeightedMiamiOff, height = 6, width = 9)
+ggsave("CMU_WeightedMiamiDef.png", plot =  CMU_WeightedMiamiDef, height = 6, width = 9)
+
+Miami2024ScoresList
+```
+
+```{r}
+######################################### Week 11: Ball State
+BSU_Total <- ggplot(data = Miami2024ScoresList$`Week 11`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Ball State"), show.legend = T, size = 1) +
+ scale_color_manual(values = c( "black","#a4000c"),
+                    labels = c( "Ball State","Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2050.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,41)) +
+ scale_x_continuous(breaks = c(1,33,70,105,146), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,39,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Ball State vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Ball State plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+BSU_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 11`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("black", "#a4000c"),
+                    labels = c("Ball State Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=23, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=23, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2050.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,25)) +
+ scale_x_continuous(breaks = c(1,33,70,105,146), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,24,4))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Ball State vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Ball State defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+BSU_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 11`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "black"),
+                    labels = c("Miami (OH) Defense", "Ball State Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=16.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=16.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2050.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,18)) +
+  scale_x_continuous(breaks = c(1,33,70,105,146), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,18,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Ball State vs. Miami (OH)",
+         subtitle = "Ball State offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+BSU_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 11`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Ball State"), show.legend = T, size = 1) +
+ scale_color_manual(values = c( "black","#a4000c"),
+                    labels = c( "Ball State","Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=61.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=61.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2050.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-8.7,67)) +
+ scale_x_continuous(breaks = c(1,33,70,105,146), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(-5,65,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Ball State vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Ball State plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+BSU_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 11`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("black", "#a4000c"),
+                    labels = c("Ball State Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=35.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=35.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2050.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-14.1,40)) +
+  scale_x_continuous(breaks = c(1,33,70,105,146), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(-12,39,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Ball State vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Ball State defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+BSU_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 11`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "black"),
+                    labels = c("Miami (OH) Defense", "Ball State Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=36.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2050.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,40)) +
+  scale_x_continuous(breaks = c(1,33,70,105,146), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,39,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Ball State vs. Miami (OH)",
+         subtitle = "Ball State offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("BSU_Total.png", plot =  BSU_Total, height = 6, width = 9)
+ggsave("BSU_MiamiOff.png", plot =  BSU_MiamiOff, height = 6, width = 9)
+ggsave("BSU_MiamiDef.png", plot =  BSU_MiamiDef, height = 6, width = 9)
+ggsave("BSU_WeightedTot.png", plot =  BSU_WeightedTot, height = 6, width = 9)
+ggsave("BSU_WeightedMiamiOff.png", plot =  BSU_WeightedMiamiOff, height = 6, width = 9)
+ggsave("BSU_WeightedMiamiDef.png", plot =  BSU_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 12: Kent State
+KSU_Total <- ggplot(data = Miami2024ScoresList$`Week 12`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Kent State"), show.legend = T, size = 1) +
+ scale_color_manual(values = c( "#003976","#a4000c"),
+                    labels = c("Kent State","Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=32.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=32.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2309.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,36)) +
+ scale_x_continuous(breaks = c(1,42,81,111,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,35,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Kent State vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Kent State plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+KSU_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 12`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#003976", "#a4000c"),
+                    labels = c("Kent State Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=23, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=23, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2309.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,25)) +
+ scale_x_continuous(breaks = c(0,40,81,113,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,24,4))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Kent State vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Kent State defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+KSU_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 12`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#003976"),
+                    labels = c("Miami (OH) Defense", "Kent State Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=13.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=13.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2309.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,15)) +
+  scale_x_continuous(breaks = c(0,40,81,113,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,15,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Kent State vs. Miami (OH)",
+         subtitle = "Kent State offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+KSU_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 12`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Kent State"), show.legend = T, size = 1) +
+ scale_color_manual(values = c( "#003976","#a4000c"),
+                    labels = c("Kent State","Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=61.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=61.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2309.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,66)) +
+ scale_x_continuous(breaks = c(1,34,71,101,140), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,65,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Kent State vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Kent State plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+KSU_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 12`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#003976", "#a4000c"),
+                    labels = c("Kent State Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=46.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=46.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2309.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,50)) +
+  scale_x_continuous(breaks = c(0,40,81,113,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,48,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Kent State vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Kent State defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+KSU_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 12`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#003976"),
+                    labels = c("Miami (OH) Defense", "Kent State Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=16.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=16.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2309.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,140.4), ylim = c(-.1,18)) +
+  scale_x_continuous(breaks = c(0,40,81,113,140), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,18,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Kent State vs. Miami (OH)",
+         subtitle = "Kent State offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("KSU_Total.png", plot =  KSU_Total, height = 6, width = 9)
+ggsave("KSU_MiamiOff.png", plot =  KSU_MiamiOff, height = 6, width = 9)
+ggsave("KSU_MiamiDef.png", plot =  KSU_MiamiDef, height = 6, width = 9)
+ggsave("KSU_WeightedTot.png", plot =  KSU_WeightedTot, height = 6, width = 9)
+ggsave("KSU_WeightedMiamiOff.png", plot =  KSU_WeightedMiamiOff, height = 6, width = 9)
+ggsave("KSU_WeightedMiamiDef.png", plot =  KSU_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 13: NIU
+NIU_Total <- ggplot(data = Miami2024ScoresList$`Week 13`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "NIU"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#F1122C"),
+                    labels = c("Miami (OH)", "NIU"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=43.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=43.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2459.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,47)) +
+ scale_x_continuous(breaks = c(1,35,72,106,146), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,45,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for NIU vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all NIU plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+NIU_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 13`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#F1122C", "#a4000c"),
+                    labels = c("NIU Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=21, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2459.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,23)) +
+ scale_x_continuous(breaks = c(1,35,72,106,146), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,21,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for NIU vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. NIU defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+NIU_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 13`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#F1122C"),
+                    labels = c("Miami (OH) Defense", "NIU Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=22, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=22, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2459.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,24)) +
+  scale_x_continuous(breaks = c(1,35,72,106,146), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,24,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for NIU vs. Miami (OH)",
+         subtitle = "NIU offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+NIU_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 13`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "NIU"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#F1122C"),
+                    labels = c("Miami (OH)", "NIU"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=66.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=66.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2459.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,72)) +
+ scale_x_continuous(breaks = c(1,35,72,106,146), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,70,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for NIU vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all NIU plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+NIU_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 13`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#F1122C", "#a4000c"),
+                    labels = c("NIU Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=26.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=26.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2459.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,30)) +
+  scale_x_continuous(breaks = c(1,35,72,106,146), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,28,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for NIU vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. NIU defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+NIU_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 13`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#F1122C"),
+                    labels = c("Miami (OH) Defense", "NIU Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=41.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=41.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/2459.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,146.4), ylim = c(-.1,45)) +
+  scale_x_continuous(breaks = c(1,35,72,106,146), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,44,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for NIU vs. Miami (OH)",
+         subtitle = "NIU offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("NIU_Total.png", plot =  NIU_Total, height = 6, width = 9)
+ggsave("NIU_MiamiOff.png", plot =  NIU_MiamiOff, height = 6, width = 9)
+ggsave("NIU_MiamiDef.png", plot =  NIU_MiamiDef, height = 6, width = 9)
+ggsave("NIU_WeightedTot.png", plot =  NIU_WeightedTot, height = 6, width = 9)
+ggsave("NIU_WeightedMiamiOff.png", plot =  NIU_WeightedMiamiOff, height = 6, width = 9)
+ggsave("NIU_WeightedMiamiDef.png", plot =  NIU_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 14: Bowling Green
+BG_Total <- ggplot(data = Miami2024ScoresList$`Week 14`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Bowling Green"), show.legend = T, size = 1) +
+ scale_color_manual(values = c( "#492000","#a4000c"),
+                    labels = c( "Bowling Green", "Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=40.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=40.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/189.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,144.4), ylim = c(-.1,44)) +
+ scale_x_continuous(breaks = c(1,36,69,105,144), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,42,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Bowling Green vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Bowling Green plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+BG_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 14`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#492000", "#a4000c"),
+                    labels = c("Bowling Green Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=18.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=18.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/189.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,144.4), ylim = c(-.1,20)) +
+ scale_x_continuous(breaks = c(1,36,69,105,144), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,18,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Bowling Green vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Bowling Green defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+BG_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 14`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#492000"),
+                    labels = c("Miami (OH) Defense", "Bowling Green Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=25, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=25, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/189.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,144.4), ylim = c(-.1,28)) +
+  scale_x_continuous(breaks = c(1,36,69,105,144), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,25,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Bowling Green vs. Miami (OH)",
+         subtitle = "Bowling Green offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+BG_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 14`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Bowling Green"), show.legend = T, size = 1) +
+ scale_color_manual(values = c( "#492000","#a4000c"),
+                    labels = c( "Bowling Green", "Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=78.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=78.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/189.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,144.4), ylim = c(-.1,85)) +
+ scale_x_continuous(breaks = c(1,36,69,105,144), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,80,8))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Bowling Green vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Bowling Green plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+BG_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 14`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#492000", "#a4000c"),
+                    labels = c("Bowling Green Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/189.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,144.4), ylim = c(-.1,48)) +
+  scale_x_continuous(breaks = c(1,36,69,105,144), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,45,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Bowling Green vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Bowling Green defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+BG_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 14`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#492000"),
+                    labels = c("Miami (OH) Defense", "Bowling Green Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=35.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=35.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/189.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,144.4), ylim = c(-.1,39)) +
+  scale_x_continuous(breaks = c(1,36,69,105,144), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,39,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Bowling Green vs. Miami (OH)",
+         subtitle = "Bowling Green offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("BG_Total.png", plot =  BG_Total, height = 6, width = 9)
+ggsave("BG_MiamiOff.png", plot =  BG_MiamiOff, height = 6, width = 9)
+ggsave("BG_MiamiDef.png", plot =  BG_MiamiDef, height = 6, width = 9)
+ggsave("BG_WeightedTot.png", plot =  BG_WeightedTot, height = 6, width = 9)
+ggsave("BG_WeightedMiamiOff.png", plot =  BG_WeightedMiamiOff, height = 6, width = 9)
+ggsave("BG_WeightedMiamiDef.png", plot =  BG_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 15: Ohio (MAC Title)
+OUMAC_Total <- ggplot(data = Miami2024ScoresList$`Week 15`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Ohio"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#295A29"),
+                    labels = c("Miami (OH)", "Ohio"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=44.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,137.4), ylim = c(-.1,48)) +
+ scale_x_continuous(breaks = c(1,34,68,106,137), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,45,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Ohio vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Ohio plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+OUMAC_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 15`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#295A29", "#a4000c"),
+                    labels = c("Ohio Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=18.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=18.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,137.4), ylim = c(-.1,20)) +
+ scale_x_continuous(breaks = c(1,34,68,106,137), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,20,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Ohio vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Ohio defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+OUMAC_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 15`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#295A29"),
+                    labels = c("Miami (OH) Defense", "Ohio Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=25.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=25.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,137.4), ylim = c(-.1,28)) +
+  scale_x_continuous(breaks = c(1,34,68,106,137), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,27,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Ohio vs. Miami (OH)",
+         subtitle = "Ohio offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+OUMAC_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 15`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Ohio"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#295A29"),
+                    labels = c("Miami (OH)", "Ohio"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=66.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=66.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,137.4), ylim = c(-.1,72)) +
+ scale_x_continuous(breaks = c(1,34,68,106,137), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,70,7))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Ohio vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Ohio plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+OUMAC_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 15`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#295A29", "#a4000c"),
+                    labels = c("Ohio Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=26.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=26.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,137.4), ylim = c(-.1,30)) +
+  scale_x_continuous(breaks = c(1,34,68,106,137), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,28,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Ohio vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Ohio defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+OUMAC_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 15`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#295A29"),
+                    labels = c("Miami (OH) Defense", "Ohio Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=41.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=41.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/195.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,137.4), ylim = c(-.1,45)) +
+  scale_x_continuous(breaks = c(1,34,68,106,137), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,42,3))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Ohio vs. Miami (OH)",
+         subtitle = "Ohio offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("OUMAC_Total.png", plot =  OUMAC_Total, height = 6, width = 9)
+ggsave("OUMAC_MiamiOff.png", plot =  OUMAC_MiamiOff, height = 6, width = 9)
+ggsave("OUMAC_MiamiDef.png", plot =  OUMAC_MiamiDef, height = 6, width = 9)
+ggsave("OUMAC_WeightedTot.png", plot =  OUMAC_WeightedTot, height = 6, width = 9)
+ggsave("OUMAC_WeightedMiamiOff.png", plot =  OUMAC_WeightedMiamiOff, height = 6, width = 9)
+ggsave("OUMAC_WeightedMiamiDef.png", plot =  OUMAC_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+######################################### Week 16: Colorado State
+CSU_Total <- ggplot(data = Miami2024ScoresList$`Week 16`) +
+ geom_step(aes(x=game_play_number, y= Miami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_TotScore, color = "Colorado State"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#1e4d2b", "#a4000c"),
+                    labels = c("Colorado State","Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=52.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=52.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/36.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,156.4), ylim = c(-.1,57)) +
+ scale_x_continuous(breaks = c(1,44,78,121,156), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,55,5))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Colorado State vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Colorado State plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+CSU_MiamiOff <- ggplot(data = Miami2024ScoresList$`Week 16`) +
+ geom_step(aes(x=game_play_number, y= Miami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#1e4d2b", "#a4000c"),
+                    labels = c("Colorado State Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=25.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=25.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/36.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,156.4), ylim = c(-.1,28)) +
+ scale_x_continuous(breaks = c(1,44,78,121,156), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,27,3))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "Game Scoring for Colorado State vs. Miami (OH)",
+      subtitle = "Miami (OH) offense vs. Colorado State defense",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+CSU_MiamiDef <- ggplot(data = Miami2024ScoresList$`Week 16`) +
+ geom_step(aes(x=game_play_number, y= Miami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= Opp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#1e4d2b"),
+                    labels = c("Miami (OH) Defense", "Colorado State Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=27.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=27.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/36.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,156.4), ylim = c(-.1,30)) +
+  scale_x_continuous(breaks = c(1,44,78,121,156), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,28,4))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "Game Scoring for Colorado State vs. Miami (OH)",
+         subtitle = "Colorado State offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+CSU_WeightedTot <- ggplot(data = Miami2024ScoresList$`Week 16`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_TotScore, color = "Miami (OH)"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_TotScore, color = "Colorado State"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#1e4d2b", "#a4000c"),
+                    labels = c("Colorado State","Miami (OH)"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=101.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=101.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/36.png"), size = .15, by="width") +
+ theme_minimal() +
+ coord_cartesian(expand = FALSE, xlim =c (-.1,156.4), ylim = c(-.1,110)) +
+ scale_x_continuous(breaks = c(1,44,78,121,156), labels =c("1","2","3","4","End")) +
+ scale_y_continuous(breaks = c(seq(0,110,10))) +
+ theme(panel.grid = element_blank(),
+      axis.line = element_line(color = "black", size = 1),
+      axis.ticks = element_line(color = "black", size = .75),
+      axis.ticks.length = unit(0.05, "inch"),
+      legend.position = "bottom",
+      legend.title = element_text(hjust = 0.5),
+      legend.title.position = "left") +
+ labs(title = "EPA-Weighted Game Scoring for Colorado State vs. Miami (OH)",
+      subtitle = "all Miami (OH) plays vs. all Colorado State plays",
+      x = "Quarter",
+      y = "Cumulative Game Score",
+      caption = "Source: cfbfastr")
+
+CSU_WeightedMiamiOff <- ggplot(data = Miami2024ScoresList$`Week 16`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_OffScore, color = "Offense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_DefScore, color = "Defense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#1e4d2b", "#a4000c"),
+                    labels = c("Colorado State Defense", "Miami (OH) Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=9, y=50.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=21, y=50.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/36.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,156.4), ylim = c(-.1,55)) +
+  scale_x_continuous(breaks = c(1,44,78,121,156), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,54,6))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Colorado State vs. Miami (OH)",
+         subtitle = "Miami (OH) offense vs. Colorado State defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+CSU_WeightedMiamiDef <- ggplot(data = Miami2024ScoresList$`Week 16`) +
+ geom_step(aes(x=game_play_number, y= WeightedMiami_DefScore, color = "Defense"),  size=1) +
+ geom_step(aes(x=game_play_number, y= WeightedOpp_OffScore, color = "Offense"), show.legend = T, size = 1) +
+ scale_color_manual(values = c("#a4000c", "#1e4d2b"),
+                    labels = c("Miami (OH) Defense", "Colorado State Offense"),
+                    guide = guide_legend(title = "Teams",
+                                         direction = "horizontal")) +
+   geom_image(aes(x=19, y=61.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/193.png"), size = .2, by="width") +
+  geom_image(aes(x=7, y=61.5, image = "http://a.espncdn.com/i/teamlogos/ncaa/500/36.png"), size = .15, by="width") +
+  theme_minimal() +
+  coord_cartesian(expand = FALSE, xlim =c (-.1,156.4), ylim = c(-.1,66)) +
+  scale_x_continuous(breaks = c(1,44,78,121,156), labels =c("1","2","3","4","End")) +
+  scale_y_continuous(breaks = c(seq(0,65,5))) +
+  theme(panel.grid = element_blank(),
+        axis.line = element_line(color = "black", size = 1),
+        axis.ticks = element_line(color = "black", size = .75),
+        axis.ticks.length = unit(0.05, "inch"),
+        legend.position = "bottom",
+        legend.title = element_text(hjust = 0.5),
+        legend.title.position = "left") +
+    labs(title = "EPA-Weighted Game Scoring for Colorado State vs. Miami (OH)",
+         subtitle = "Colorado State offense vs. Miami (OH) defense",
+         x = "Quarter",
+         y = "Cumulative Game Score",
+         caption = "Source: cfbfastr")
+
+ggsave("CSU_Total.png", plot =  CSU_Total, height = 6, width = 9)
+ggsave("CSU_MiamiOff.png", plot =  CSU_MiamiOff, height = 6, width = 9)
+ggsave("CSU_MiamiDef.png", plot =  CSU_MiamiDef, height = 6, width = 9)
+ggsave("CSU_WeightedTot.png", plot =  CSU_WeightedTot, height = 6, width = 9)
+ggsave("CSU_WeightedMiamiOff.png", plot =  CSU_WeightedMiamiOff, height = 6, width = 9)
+ggsave("CSU_WeightedMiamiDef.png", plot =  CSU_WeightedMiamiDef, height = 6, width = 9)
+```
+
+```{r}
+plays2024 <- load_cfb_pbp(year=2024)
+
+plays2024 <- plays2024[order(plays2024$week, plays2024$game_id, -plays2024$adj_TimeSecsRem, plays2024$game_play_number, plays2024$drive_play_number),]
+
+# third and fourth down conv and stop calculating
+test <- Miami2024_score %>% filter(down == 4 & play_type != "Timeout" & penalty_no_play == FALSE & punt == 0 & fg_made == FALSE)
+test1 <- Miami2024_score %>%  filter(down == 4  & play_type != "Timeout" & turnover == 0 & punt == 0 & fg_made == FALSE & ((first_by_yards == 1 | first_by_penalty == 1) |
+   (yards_gained >= distance)))
+
+test2 <- Miami2024_score %>% mutate(oddities = case_when(
+    (play_type == "Penalty" & down ==4 & lag(down,n=1)== 4 & lead(down,n=1) == 1 &lead(pos_team,n=1) == def_pos_team) ~ 1,
+    TRUE ~ 0)) %>% 
+  filter( down == 4 & (lag(down, n=1) == 3 | lag(down,n=1) == 4) &(lead(down,n=1) %in% c(1,0)) & penalty_no_play == FALSE & (!(play_type %in% c("Timeout", "Rushing Touchdown", "Passing Touchdown"))) & first_by_yards == FALSE & fg_made == FALSE & first_by_penalty == 0 & (down_end != 4 | (down_end == 4 & fg_inds == TRUE & fg_made == FALSE)) & oddities == 0 & punt == 0) %>% 
+  select(-oddities)
+test0 <- rbind(test1, test2)  
+
+check <- anti_join(test, test0)
+
+
+test00 <- Miami2024_score %>% filter(down == 3 & play_type != "Timeout" & penalty_no_play == FALSE & punt == 0 & fg_made == FALSE)
+
+test3 <- Miami2024_score %>%  filter((down == 3  & play_type != "Timeout" & turnover == 0 & (first_by_yards == 1 | first_by_penalty == 1 |
+   yards_gained >= distance)))
+
+test4 <- Miami2024_score %>%  filter(down == 3 & (lead(down, n=1) == 4 | turnover == 1 | (lead(down, n=1) != 4 & (lead(play_type,n=1) == "End Period" | (lead(end_of_half, n=1) == 1 & str_detect(play_text, "Kneel") == FALSE & str_detect(play_text, "kneel") == FALSE)  | (lead(punt_play, n=2) == 1 & play_type != "Penalty") | (lead(fg_inds,n=2) == TRUE & lead(fg_made,n=2) == TRUE & lead(pos_team,n=2) == pos_team) | lag(down,n=1) == 4 & lag(punt,n=1) == 1 & lag(play_type,n=2) == "Timeout"))) & penalty_no_play == FALSE & (!(play_type %in% c("Timeout", "Rushing Touchdown", "Passing Touchdown"))) & first_by_yards == FALSE & fg_made == FALSE & first_by_penalty == 0)
+
+test5 <- rbind(test3, test4)
+   
+check2 <- anti_join(test5, test00)     
+
+
+test7 <- Miami2024_score %>% filter( punt_play = 0 & (((str_detect(play_type, "Blocked") == TRUE | str_detect(play_text, "block") == TRUE | str_detect(play_text, "BLOCK") == TRUE) & penalty_flag == FALSE) | ((str_detect(play_type, "Blocked") == TRUE | str_detect(play_text, "block") == TRUE) & penalty_flag == TRUE & str_detect(play_text, "kick attempt blocked") == TRUE)))
+
+Miami2024_score %>%  filter(fg_inds == 1 & (str_detect(play_type, "Blocked") == TRUE | str_detect(play_text, "block") == TRUE |  str_detect(play_text, "BLOCK") == TRUE) )
+
+Miami2024_score %>% filter(touchdown == 0 & td_play == 1)
+    acc
+```
