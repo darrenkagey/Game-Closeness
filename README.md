@@ -34,3 +34,10 @@ I assigned value to each play for Miami OH Football in 2024, using 2 different m
 2) Using an EPA-weighted version of the play scoring system above, where the play score is multiplied by the offensive or defensive EPA on the play to weigh for in-game context
 
 ## Results
+6 Step Line Chart Visualizations for each game
+   - Both team's cumulative total game score
+   - Both team's cumulative offensive game score
+   - Both team's cumulative defensive game score
+   - Both team's cumulative EPA-Weighted total game score
+   - Both team's cumulative EPA-Weighted offensive game score
+   - Both team's cumulative EPA-Weighted defensive game score
